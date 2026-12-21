@@ -113,9 +113,11 @@ LLM_MODEL=meta-llama/Meta-Llama-3-8B-Instruct
 
 ## Security Notes
 
-- **Signed Tokens:** Streaming endpoints require HMAC-SHA256 signed tokens derived from `server.secret_key` with a 1-hour TTL.
+- **Signed Tokens:** Streaming endpoints require HMAC-SHA256 signed tokens derived from `server.secret_key` with a 1-hour TTL. Tokens with future timestamps beyond a 5-minute clock skew are rejected.
+- **Input Caps:** `q`/follow-up queries are limited to 2000 chars, context to 64k, to bound LLM usage per request.
 - **Secret Hygiene:** Ensure `server.secret_key` is set in `settings.yml`. Unset or default secrets (`ultrasecretkey`) will trigger a startup warning.
 - **Client Protection:** API keys and provider endpoints are processed strictly server-side and are never exposed to the browser.
+- **Proxy Support:** Outbound LLM requests honor `searx.network` proxy settings and `HTTPS_PROXY`/`NO_PROXY` environment variables.
 
 ## Development
 ```bash
@@ -130,3 +132,13 @@ python tests/demo.py   # UI demo at localhost:5000
 - **Answer box never appears** — check `docker compose logs core` for the plugin's startup line. Missing `LLM_PROVIDER`/`LLM_URL` or `LLM_KEY` is logged as a warning. Also check the plugin is enabled in your own Preferences (it's per-user).
 - **"Model provided reasoning but stopped before the final answer"** — the model spent the whole token budget thinking. Set `LLM_REASONING_MAX_TOKENS` (e.g. `2000`).
 - **Ollama on the Windows host, SearXNG in Docker** — `localhost` inside the container refers to the container itself. Use `LLM_URL=http://host.docker.internal:11434/v1/chat/completions`.
+
+## Recent Changes
+
+- **Copy button preserves citations** — copied answers now include `[n]` citation markers.
+- **Empty follow-ups fixed** — submitting a blank follow-up no longer records a phantom user turn in history/URL state.
+- **Clearer stream errors** — the UI now shows the server's error message (e.g. expired token tells you to reload) instead of a bare status.
+- **Endpoint hardening** — request size caps, token clock-skew rejection, and proper 403/400 responses for invalid tokens, non-JSON bodies, and empty queries.
+- **HTTPS proxy support** — outbound LLM calls respect `searx.network` proxies and standard proxy env vars.
+- **Config parsing deduplicated** — env var parsing uses shared helpers; same defaults and warnings as before.
+- **Gemini `key=` handling** — a key already present in `LLM_URL` is no longer appended twice.
