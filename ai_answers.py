@@ -1,6 +1,6 @@
-import json, os, logging, base64, time, hashlib, codecs, re, http.client, ssl, hmac
+import json, os, logging, base64, time, hashlib, codecs, http.client, ssl, hmac
 from urllib.parse import urlparse
-from searx import network
+from urllib.request import getproxies, proxy_bypass
 try:
     from searx.network import get_network
 except ImportError:
@@ -14,16 +14,55 @@ from markupsafe import Markup
 
 logger = logging.getLogger(__name__)
 
+PLUGIN_NAME = "AI Answers"
+
 TOKEN_EXPIRY_SEC = 3600
+TOKEN_CLOCK_SKEW_SEC = 300
 STREAM_CHUNK_SIZE = 512
 STREAM_TIMEOUT_SEC = 60
+MAX_QUERY_CHARS = 2000
+MAX_CONTEXT_CHARS = 64000
+TRUE_VALUES = ('true', '1', 'yes', 'on')
+
+def _env_bool(name: str, default: bool) -> bool:
+    return os.getenv(name, str(default)).lower().strip() in TRUE_VALUES
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except (ValueError, TypeError):
+        logger.warning(f"{PLUGIN_NAME}: Invalid {name} value. Enforcing default ({default}).")
+        return default
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (ValueError, TypeError):
+        logger.warning(f"{PLUGIN_NAME}: Invalid {name} value. Enforcing default ({default}).")
+        return default
+
+def _get_https_proxy(url: str):
+    """Resolve an HTTPS proxy URL from searx network settings or the environment."""
+    parsed = urlparse(url)
+    if parsed.scheme != 'https' or not parsed.hostname or proxy_bypass(parsed.hostname):
+        return None
+    if get_network is not None:
+        try:
+            proxies = getattr(get_network(), 'proxies', None) or {}
+            proxy = proxies.get('https') or proxies.get('all://') or proxies.get('all')
+            if proxy:
+                return proxy
+        except Exception:
+            pass
+    return getproxies().get('https')
+
 
 def _get_streaming_connection(url: str):
     parsed = urlparse(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
     path = parsed.path + ('?' + parsed.query if parsed.query else '')
-    
+
     verify_ssl = True
     if get_network is not None:
         try:
@@ -31,18 +70,28 @@ def _get_streaming_connection(url: str):
             verify_ssl = getattr(net, 'verify', True)
         except Exception:
             pass
-    
+
     if parsed.scheme == 'https':
-        ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
+        if verify_ssl:
+            ctx = ssl.create_default_context()
+        else:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        proxy = _get_https_proxy(url)
+        if proxy:
+            p = urlparse(proxy if '://' in proxy else f'http://{proxy}')
+            conn = http.client.HTTPSConnection(p.hostname, p.port or 8080, timeout=STREAM_TIMEOUT_SEC, context=ctx)
+            conn.set_tunnel(host, port)
+            return conn, path
         conn = http.client.HTTPSConnection(host, port, timeout=STREAM_TIMEOUT_SEC, context=ctx)
     else:
         conn = http.client.HTTPConnection(host, port, timeout=STREAM_TIMEOUT_SEC)
-    
+
     return conn, path
 
 
 
-PLUGIN_NAME = "AI Answers"
 DEFAULT_TABS = "general,science,it,news"
 
 PROVIDER_PRESETS = {
@@ -162,7 +211,6 @@ INTERACTIVE_CSS = '''
                             color: var(--color-result-link, #5e81ac); 
                             background: var(--color-base-background-hover, rgba(0,0,0,0.05)) !important;
                         }
-                        .sxng-input-submit svg { width: 18px; height: 18px; fill: currentColor; }
                         .sxng-input-submit svg { width: 18px; height: 18px; fill: currentColor; }
                         .sxng-reasoning {
                             margin: 0.5rem 0; padding: 0.5rem;
@@ -348,7 +396,7 @@ INTERACTIVE_JS = r'''
                             const btn = e.currentTarget;
                             const originalContent = btn.innerHTML;
                             const text = Array.from(data.childNodes)
-                                .filter(n => n.nodeType === 3 || n.tagName === 'SPAN')
+                                .filter(n => n.nodeType === 3 || n.tagName === 'SPAN' || n.tagName === 'A')
                                 .map(n => n.textContent)
                                 .join('');
                             await navigator.clipboard.writeText(text);
@@ -381,13 +429,15 @@ INTERACTIVE_JS = r'''
                         const handleAction = async (e) => {
                             if (e) e.preventDefault();
                             const val = input.value.trim();
-                            
-                            conversation.turns.push({role: 'user', content: val, ts: Date.now()});
-                            updateState();
-                            
-                            const currentText = conversation.turns.slice(0, -1).slice(-6)
+
+                            const currentText = conversation.turns.slice(-6)
                                 .map(t => (t.role === 'user' ? 'Q' : 'A') + ': ' + t.content)
                                 .join('\\n\\n');
+
+                            if (val) {
+                                conversation.turns.push({role: 'user', content: val, ts: Date.now()});
+                            }
+                            updateState();
 
                             input.value = '';
                             input.blur();
@@ -528,9 +578,14 @@ FRONTEND_JS_TEMPLATE = r"""
 
             clearTimeout(timeoutId);
             if (!res.ok) {
+                let errMsg = res.statusText;
+                try {
+                    const errBody = await res.text();
+                    if (errBody) errMsg = errBody.slice(0, 300);
+                } catch(e) {}
                 const errSpan = document.createElement('span');
                 errSpan.style.color = '#bf616a';
-                errSpan.textContent = "Error: " + res.statusText;
+                errSpan.textContent = "Error: " + errMsg;
                 data.appendChild(errSpan);
                 return;
             }
@@ -863,8 +918,8 @@ class SXNGPlugin(Plugin):
             logger.warning(f"{PLUGIN_NAME}: Ollama unload error: {e}")
 
     def _load_config(self):
-        self.interactive = os.getenv('LLM_INTERACTIVE', 'true').lower().strip() in ('true', '1', 'yes', 'on')
-        self.question_mark_required = os.getenv('LLM_QUESTION_MARK_REQUIRED', 'false').lower().strip() in ('true', '1', 'yes', 'on')
+        self.interactive = _env_bool('LLM_INTERACTIVE', True)
+        self.question_mark_required = _env_bool('LLM_QUESTION_MARK_REQUIRED', False)
         raw_provider = os.getenv('LLM_PROVIDER', '').lower().strip()
         
         raw_url = os.getenv('LLM_URL', '').strip()
@@ -907,16 +962,8 @@ class SXNGPlugin(Plugin):
 
         self.model = os.getenv('LLM_MODEL', preset['model']).strip()
 
-        try:
-            self.max_tokens = max(1, int(os.getenv('LLM_MAX_TOKENS', 500)))
-        except ValueError:
-            logger.warning(f"{PLUGIN_NAME}: Invalid LLM_MAX_TOKENS value. Enforcing default (500).")
-            self.max_tokens = 500
-        try:
-            self.reasoning_max_tokens = max(0, int(os.getenv('LLM_REASONING_MAX_TOKENS', 0)))
-        except ValueError:
-            logger.warning(f"{PLUGIN_NAME}: Invalid LLM_REASONING_MAX_TOKENS value. Enforcing default (0).")
-            self.reasoning_max_tokens = 0
+        self.max_tokens = _env_int('LLM_MAX_TOKENS', 500, minimum=1)
+        self.reasoning_max_tokens = _env_int('LLM_REASONING_MAX_TOKENS', 0)
         self.extra_body = {}
         raw_extra_body = os.getenv('LLM_EXTRA_BODY', '').strip()
         if raw_extra_body:
@@ -928,26 +975,14 @@ class SXNGPlugin(Plugin):
                     logger.warning(f"{PLUGIN_NAME}: LLM_EXTRA_BODY must be a JSON object. Ignoring.")
             except json.JSONDecodeError as e:
                 logger.warning(f"{PLUGIN_NAME}: Invalid JSON in LLM_EXTRA_BODY ({e}). Ignoring.")
-        try:
-            self.temperature = float(os.getenv('LLM_TEMPERATURE', 0.2))
-        except ValueError:
-            logger.warning(f"{PLUGIN_NAME}: Invalid LLM_TEMPERATURE value. Enforcing default (0.2).")
-            self.temperature = 0.2
-        try:
-            self.context_deep_count = max(0, int(os.getenv('LLM_CONTEXT_DEEP_COUNT', 5)))
-        except ValueError:
-            logger.warning(f"{PLUGIN_NAME}: Invalid LLM_CONTEXT_DEEP_COUNT value. Enforcing default (5).")
-            self.context_deep_count = 5
-        try:
-            self.context_shallow_count = max(0, int(os.getenv('LLM_CONTEXT_SHALLOW_COUNT', 15)))
-        except ValueError:
-            logger.warning(f"{PLUGIN_NAME}: Invalid LLM_CONTEXT_SHALLOW_COUNT value. Enforcing default (15).")
-            self.context_shallow_count = 15
+        self.temperature = _env_float('LLM_TEMPERATURE', 0.2)
+        self.context_deep_count = _env_int('LLM_CONTEXT_DEEP_COUNT', 5)
+        self.context_shallow_count = _env_int('LLM_CONTEXT_SHALLOW_COUNT', 15)
 
         self.allowed_tabs = set(t.strip() for t in os.getenv('LLM_TABS', DEFAULT_TABS).split(','))
-        self.collapsed = os.getenv('LLM_COLLAPSED', 'true').lower().strip() in ('true', '1', 'yes', 'on')
-        self.hide_native_answers = os.getenv('LLM_HIDE_NATIVE_ANSWERS', 'true').lower().strip() in ('true', '1', 'yes', 'on')
-        self.url_state = os.getenv('LLM_URL_STATE', 'true').lower().strip() in ('true', '1', 'yes', 'on')
+        self.collapsed = _env_bool('LLM_COLLAPSED', True)
+        self.hide_native_answers = _env_bool('LLM_HIDE_NATIVE_ANSWERS', True)
+        self.url_state = _env_bool('LLM_URL_STATE', True)
         
         preset_url = preset['url']
         if preset_url and '{model}' in preset_url:
@@ -960,7 +995,7 @@ class SXNGPlugin(Plugin):
             raw_url = f"https://{raw_url}"
         self.endpoint_url = raw_url
         
-        self.ollama_unload_after = os.getenv('LLM_OLLAMA_UNLOAD_AFTER', 'false').lower().strip() in ('true', '1', 'yes', 'on')
+        self.ollama_unload_after = _env_bool('LLM_OLLAMA_UNLOAD_AFTER', False)
         self.ollama_unload_url = ''
         if self.provider == 'ollama' and self.ollama_unload_after:
             try:
@@ -1028,7 +1063,21 @@ class SXNGPlugin(Plugin):
                    
         return results, infoboxes, answers
 
-
+    def _verify_token(self, token: str):
+        """Returns None on success, otherwise a short error description."""
+        try:
+            ts, sig = token.rsplit('.', 1)
+            expected = hmac.new(self.secret.encode('utf-8'), ts.encode('utf-8'), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                return 'invalid token'
+            age = time.time() - float(ts)
+            if age > TOKEN_EXPIRY_SEC:
+                return 'token expired'
+            if age < -TOKEN_CLOCK_SKEW_SEC:
+                return 'invalid token'
+            return None
+        except (ValueError, KeyError, AttributeError):
+            return 'invalid token'
 
     def init(self, app):
         if not self.provider:
@@ -1038,22 +1087,20 @@ class SXNGPlugin(Plugin):
         def ai_auxiliary_search():
             if not self.api_key:
                 abort(403)
-            
-            data = request.json or {}
-            token = data.get('tk', '')
-            
-            # Token access control
-            try:
-                ts, sig = token.rsplit('.', 1)
-                expected = hmac.new(self.secret.encode('utf-8'), ts.encode('utf-8'), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(sig, expected) or (time.time() - float(ts)) > TOKEN_EXPIRY_SEC:
-                    abort(403)
-            except (ValueError, KeyError, AttributeError):
-                abort(403)
-            query = data.get('query', '').strip()
-            lang = data.get('lang', 'all')
+
+            data = request.get_json(silent=True) or {}
+
+            token_error = self._verify_token(data.get('tk', ''))
+            if token_error:
+                abort(403, description=f"AI Answers: {token_error}")
+
+            query = str(data.get('query', '')).strip()[:MAX_QUERY_CHARS]
+            lang = str(data.get('lang', 'all'))[:32]
             categories = data.get('categories', 'general')
-            offset = data.get('offset', 0)
+            try:
+                offset = max(0, int(data.get('offset', 0)))
+            except (ValueError, TypeError):
+                offset = 0
             if not query:
                 return jsonify({'results': []})
             
@@ -1104,37 +1151,27 @@ class SXNGPlugin(Plugin):
 
         @app.route('/ai-stream', methods=['POST'])
         def handle_ai_stream():
-            data = request.json or {}
-            
-            token = data.get('tk', '')
-            q = data.get('q', '')
-            lang = data.get('lang', 'all')
-            
-            try:
-                ts, sig = token.rsplit('.', 1)
-                expected = hmac.new(self.secret.encode('utf-8'), ts.encode('utf-8'), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(sig, expected) or (time.time() - float(ts)) > TOKEN_EXPIRY_SEC:
-                    abort(403)
-            except (ValueError, KeyError, AttributeError):
-                abort(403)
+            data = request.get_json(silent=True) or {}
 
-            context_text = data.get('context', '')
-            prev_answer = (data.get('prev_answer') or '')[-4000:]
-            
-            if not self.api_key:
+            token_error = self._verify_token(data.get('tk', ''))
+            if token_error:
+                return Response(f"AI Answers: {token_error}. Reload the page to continue.", status=403)
+
+            q = str(data.get('q', ''))[:MAX_QUERY_CHARS]
+            lang = str(data.get('lang', 'all'))[:32]
+
+            context_text = str(data.get('context', ''))[:MAX_CONTEXT_CHARS]
+            prev_answer = str(data.get('prev_answer') or '')[-4000:]
+
+            if not self.api_key or not q.strip():
                 return Response("Missing API key or query", status=400)
-            
+
             today = time.strftime("%Y-%m-%d")
             target_words = int(self.max_tokens * 0.75 * 0.70)
             lang_instruction = f" Respond in {lang}." if lang not in ('all', 'auto') else ""
 
             base_sys = self.system_prompt if self.system_prompt else "You are a direct, citation-accurate search synthesis engine."
             SYSTEM = f"{base_sys} Today is {today}.{lang_instruction}"
-            max_source_idx = 0
-            if context_text:
-                indices = re.findall(r'\[(\d+)\]', context_text)
-                if indices:
-                    max_source_idx = max(map(int, indices))
 
             CORE_RULES = [
                 "Answer the question directly using the provided context.",
@@ -1177,7 +1214,9 @@ class SXNGPlugin(Plugin):
 <USER_QUERY>{q}</USER_QUERY>"""
 
             def stream_gemini():
-                if '?' in self.endpoint_url:
+                if 'key=' in self.endpoint_url:
+                    url = self.endpoint_url
+                elif '?' in self.endpoint_url:
                     url = f"{self.endpoint_url}&key={self.api_key}"
                 else:
                     url = f"{self.endpoint_url}?key={self.api_key}"

@@ -32,6 +32,7 @@ class MockEngineResults:
 searx_plugins.Plugin = MockPlugin
 searx_plugins.PluginInfo = MockPluginInfo
 searx_results.EngineResults = MockEngineResults
+searx.settings = {}
 
 sys.modules["searx"] = searx
 sys.modules["searx.plugins"] = searx_plugins
